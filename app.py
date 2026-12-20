@@ -4,18 +4,23 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.stattools import adfuller
 from sklearn.preprocessing import MinMaxScaler
-from sklearn.metrics import mean_absolute_percentage_error
+from sklearn.metrics import (
+    mean_absolute_error,
+    root_mean_squared_error,
+    mean_absolute_percentage_error
+)
 import tensorflow as tf
 from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import LSTM, Dense
+from tensorflow.keras.layers import LSTM, Dropout, Dense
 
 # --- KONFIGURASI HALAMAN ---
 st.set_page_config(
     page_title="Prediksi Omset UMKM Kuliner",
     page_icon="🍽️",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="auto"
 )
 
 # --- CUSTOM CSS DASHBOARD GELAP & RESPONSIF HP ---
@@ -29,71 +34,144 @@ st.markdown("""
         background-color: #161a22;
         border-right: 1px solid #262b36;
     }
+    .app-header-title {
+        font-size: 1.55rem;
+        font-weight: 700;
+        color: #f0f2f6;
+        margin: 0 0 0.75rem 0;
+        line-height: 1.25;
+    }
+    /* Grid KPI: 4 kolom di desktop, otomatis 2x2 di HP */
+    .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+        margin-bottom: 0.5rem;
+    }
     .top-kpi-card {
         background-color: #171b24;
         border: 1px solid #2a303c;
-        border-radius: 8px;
-        padding: 10px 14px;
-        line-height: 1.25;
+        border-radius: 10px;
+        padding: 12px 14px;
+        line-height: 1.3;
     }
     .top-kpi-label {
         font-size: 0.78rem;
         color: #9aa4b2;
-        margin-bottom: 2px;
+        margin-bottom: 4px;
     }
     .top-kpi-val {
         font-size: 1.15rem;
         font-weight: 700;
         color: #ffffff;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
     .top-kpi-sub {
-        font-size: 0.75rem;
+        font-size: 0.76rem;
         color: #4ade80;
+        margin-top: 2px;
     }
+    /* Ukuran tombol ramah sentuhan jari */
     div.stButton > button,
     div.stFormSubmitButton > button,
     div.stDownloadButton > button {
-        min-height: 44px;
-        border-radius: 8px;
+        min-height: 46px;
+        border-radius: 10px;
         font-weight: 600;
+        font-size: 0.95rem;
+    }
+    /* Mencegah auto-zoom browser HP saat mengetik di input */
+    input, textarea, select {
+        font-size: 16px !important;
     }
     @media (max-width: 768px) {
         .block-container {
-            padding-top: 1rem !important;
-            padding-left: 0.8rem !important;
-            padding-right: 0.8rem !important;
+            padding-top: 2.6rem !important;
+            padding-left: 0.75rem !important;
+            padding-right: 0.75rem !important;
+            padding-bottom: 2rem !important;
         }
-        h1 {
-            font-size: 1.35rem !important;
+        .app-header-title {
+            font-size: 1.22rem !important;
+            margin-bottom: 0.6rem !important;
+        }
+        .kpi-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 8px;
+        }
+        .top-kpi-card {
+            padding: 10px 12px;
         }
         .top-kpi-val {
-            font-size: 1rem !important;
+            font-size: 1.02rem !important;
+        }
+        /* Cegah kolom Streamlit terlalu sempit di layar HP */
+        div[data-testid="column"] {
+            min-width: 100% !important;
+            width: 100% !important;
         }
     }
     </style>
 """, unsafe_allow_html=True)
 
-# --- FUNGSI HELPER GRAFIK & EKSPOR ---
+# --- FUNGSI HELPER GRAFIK, KPI, ADF & EKSPOR ---
+def render_kpi_grid(steps, acc_lstm, mape_lstm, acc_arima, mape_arima, best_model):
+    lstm_val = f"{acc_lstm:.1f}%" if acc_lstm is not None else "-"
+    lstm_sub = f"(MAPE: {mape_lstm:.1f}%)" if mape_lstm is not None else "(MAPE: -)"
+    arima_val = f"{acc_arima:.1f}%" if acc_arima is not None else "-"
+    arima_sub = f"(MAPE: {mape_arima:.1f}%)" if mape_arima is not None else "(MAPE: -)"
+    best_val = best_model if best_model is not None else "-"
+
+    st.markdown(
+        f"""
+        <div class="kpi-grid">
+            <div class="top-kpi-card">
+                <div class="top-kpi-label">Estimasi Omset</div>
+                <div class="top-kpi-val">{steps} Periode</div>
+                <div class="top-kpi-sub">↗ Horizon</div>
+            </div>
+            <div class="top-kpi-card">
+                <div class="top-kpi-label">Akurasi LSTM</div>
+                <div class="top-kpi-val">{lstm_val}</div>
+                <div class="top-kpi-sub">{lstm_sub}</div>
+            </div>
+            <div class="top-kpi-card">
+                <div class="top-kpi-label">Akurasi ARIMA</div>
+                <div class="top-kpi-val">{arima_val}</div>
+                <div class="top-kpi-sub">{arima_sub}</div>
+            </div>
+            <div class="top-kpi-card">
+                <div class="top-kpi-label">Model Terbaik</div>
+                <div class="top-kpi-val">{best_val}</div>
+                <div class="top-kpi-sub">Otomatis</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
 def style_dashboard_chart(fig, title):
     fig.update_layout(
-        title=dict(text=title, font=dict(size=15, color="#f0f2f6")),
+        title=dict(text=title, font=dict(size=14, color="#f0f2f6"), x=0.02),
         xaxis_title="",
         yaxis_title="",
         plot_bgcolor="#11151d",
         paper_bgcolor="#171b24",
-        font=dict(color="#cfd6e0"),
-        height=410,
-        margin=dict(l=10, r=10, t=45, b=20),
+        font=dict(color="#cfd6e0", size=11),
+        height=330,
+        margin=dict(l=8, r=8, t=68, b=18),
         legend=dict(
-            orientation="v",
-            yanchor="top",
-            y=0.98,
-            xanchor="right",
-            x=0.99,
-            bgcolor="rgba(23,27,36,0.85)",
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0.0,
+            bgcolor="rgba(23,27,36,0.75)",
             bordercolor="#2d3545",
             borderwidth=1,
-            font=dict(size=11)
+            font=dict(size=10)
         ),
         hovermode="x unified"
     )
@@ -101,11 +179,40 @@ def style_dashboard_chart(fig, title):
     fig.update_yaxes(showgrid=True, gridcolor="#222834", zeroline=False)
     return fig
 
+def run_adf_test(series_values):
+    clean_vals = pd.Series(series_values).dropna().values
+    if len(clean_vals) < 6:
+        return {"stat": np.nan, "p_value": np.nan, "stationary": False}
+    stat, p_val, _, _, _, _ = adfuller(clean_vals)
+    return {
+        "stat": float(stat),
+        "p_value": float(p_val),
+        "stationary": bool(p_val < 0.05)
+    }
+
 def convert_df_to_excel(df_export):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_export.to_excel(writer, index=False, sheet_name="Prediksi_Omset")
     return output.getvalue()
+
+def get_future_dates(index, steps):
+    last_dt = pd.Timestamp(index[-1])
+    inferred = pd.infer_freq(index)
+
+    if inferred is not None:
+        try:
+            rng = pd.date_range(start=last_dt, periods=steps + 1, freq=inferred)
+            return rng[1:]
+        except Exception:
+            pass
+
+    if len(index) >= 2:
+        median_delta = pd.Series(index).diff().dropna().median()
+        if pd.notna(median_delta) and median_delta > pd.Timedelta(0):
+            return pd.date_range(start=last_dt + median_delta, periods=steps, freq=median_delta)
+
+    return pd.date_range(start=last_dt + pd.Timedelta(days=7), periods=steps, freq="7D")
 
 # --- SISTEM LOGIN ---
 if "logged_in" not in st.session_state:
@@ -115,11 +222,34 @@ if "nama_usaha" not in st.session_state:
     st.session_state["nama_usaha"] = "Yomicious Truck"
 
 if not st.session_state["logged_in"]:
-    st.title("🍽️ Prediksi Omset UMKM Kuliner")
-    st.caption("Aplikasi Estimasi Penjualan Usaha Kuliner Kota Padang")
-    st.markdown("---")
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stForm"] {
+            max-width: 400px;
+            margin: 0 auto;
+            background-color: #171b24;
+            border: 1px solid #2a303c;
+            border-radius: 12px;
+            padding: 1.25rem 1.25rem 1rem 1.25rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        """
+        <div style="text-align:center; margin-top:0.5rem; margin-bottom:1rem;">
+            <div style="font-size:1.35rem; font-weight:700; color:#f0f2f6;">🍽️ Prediksi Omset UMKM Kuliner</div>
+            <div style="font-size:0.82rem; color:#9aa4b2; margin-top:2px;">Aplikasi Estimasi Penjualan Usaha Kuliner Kota Padang</div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
     with st.form("login_form"):
-        st.subheader("🔐 Masuk Akun Usaha")
+        st.markdown("##### 🔐 Masuk Akun Usaha")
         nama_input = st.text_input("Nama Usaha", value=st.session_state["nama_usaha"])
         username = st.text_input("Username", placeholder="Masukkan username...")
         password = st.text_input("Password", type="password", placeholder="Masukkan password...")
@@ -133,16 +263,28 @@ if not st.session_state["logged_in"]:
                 st.error("Username atau Password salah!")
     st.stop()
 
-# --- SIDEBAR KIRI (SATU-SATUNYA MENU NAVIGASI) ---
+# --- SIDEBAR KIRI ---
 with st.sidebar:
     st.markdown(f"### 👤 {st.session_state['nama_usaha']}")
     st.markdown("---")
 
+    uploaded_file = st.file_uploader(
+        "📂 Upload File (CSV / XLSX)",
+        type=["csv", "xlsx", "xls"],
+        key="sidebar_uploader"
+    )
+
+    if uploaded_file is not None and st.session_state.get("last_file_name") != uploaded_file.name:
+        st.session_state["last_file_name"] = uploaded_file.name
+        st.session_state.pop("forecast_result", None)
+
+    st.markdown("---")
+
     nav_items = [
-        ("data", "📊 Data Penjualan"),
         ("perbandingan", "📈 Hasil Prediksi & Perbandingan"),
-        ("laporan", "📋 Laporan Rangkuman Omset"),
         ("masa_depan", "🔮 Prediksi Omset Masa Depan"),
+        ("laporan", "📋 Laporan Rangkuman Omset"),
+        ("data", "📊 Data Penjualan"),
         ("saran", "💡 Saran & Rekomendasi Usaha"),
     ]
     if "active_nav" not in st.session_state:
@@ -158,17 +300,6 @@ with st.sidebar:
         ):
             st.session_state["active_nav"] = key
             st.rerun()
-
-    st.markdown("---")
-    uploaded_file = st.file_uploader(
-        "Upload File (CSV / XLSX)",
-        type=["csv", "xlsx", "xls"],
-        key="sidebar_uploader"
-    )
-
-    if uploaded_file is not None and st.session_state.get("last_file_name") != uploaded_file.name:
-        st.session_state["last_file_name"] = uploaded_file.name
-        st.session_state.pop("forecast_result", None)
 
     st.markdown("---")
     if st.button("🚪 Keluar", use_container_width=True, key="sidebar_logout"):
@@ -194,12 +325,13 @@ def find_best_column(df, keywords):
 if "forecast_steps" not in st.session_state:
     st.session_state["forecast_steps"] = 7
 
-# --- HEADER UTAMA + KPI KANAN ATAS ---
-head_left, head_right = st.columns([5, 5])
-with head_left:
-    st.markdown("## 🍽️ Prediksi Omset UMKM Kuliner")
+# --- HEADER UTAMA ---
+st.markdown('<div class="app-header-title">🍽️ Prediksi Omset UMKM Kuliner</div>', unsafe_allow_html=True)
 
 df = None
+raw_df = None
+prep_summary = {}
+
 if uploaded_file is not None:
     try:
         raw_df = load_sales_data(uploaded_file.getvalue(), uploaded_file.name)
@@ -218,14 +350,29 @@ if uploaded_file is not None:
             epochs = st.slider("LSTM Epochs", min_value=10, max_value=200, value=50, step=10)
             look_back = st.slider("LSTM Look Back", min_value=1, max_value=12, value=4)
 
+        raw_rows = len(raw_df)
         temp_df = raw_df[[date_col, value_col]].copy()
         temp_df.columns = ["Tanggal", "Omset"]
         temp_df["Tanggal"] = pd.to_datetime(temp_df["Tanggal"], errors="coerce")
         temp_df["Omset"] = pd.to_numeric(temp_df["Omset"], errors="coerce")
-        temp_df.dropna(inplace=True)
-        temp_df.sort_values("Tanggal", inplace=True)
-        temp_df.set_index("Tanggal", inplace=True)
-        df = temp_df
+        temp_df = temp_df.dropna(subset=["Tanggal"]).sort_values("Tanggal")
+
+        missing_before_interp = int(temp_df["Omset"].isna().sum())
+        temp_df["Omset"] = temp_df["Omset"].interpolate(method="linear", limit_direction="both")
+        temp_df = temp_df.dropna(subset=["Omset"])
+        df = temp_df.groupby("Tanggal", as_index=True)["Omset"].mean().sort_index().to_frame(name="Omset")
+
+        adf_raw = run_adf_test(df["Omset"].values)
+        diff_series = pd.Series(df["Omset"].values).diff(d).dropna() if d > 0 else pd.Series(df["Omset"].values)
+        adf_diff = run_adf_test(diff_series.values)
+
+        prep_summary = {
+            "raw_rows": raw_rows,
+            "clean_rows": len(df),
+            "missing_interp": missing_before_interp,
+            "adf_raw": adf_raw,
+            "adf_diff": adf_diff
+        }
     except Exception as e:
         st.error(f"Gagal membaca file: {e}")
 
@@ -237,36 +384,67 @@ if df is not None and len(df) >= 15:
         train_df = series_df.iloc[:train_size]
         test_df = series_df.iloc[train_size:]
 
+        # Pelatihan ARIMA pada data latih
         model_arima = ARIMA(train_df["Omset"].values, order=(p_val, d_val, q_val)).fit()
         pred_arima = model_arima.predict(start=len(train_df), end=len(series_df) - 1)
 
+        # Scaler di-fit HANYA pada data latih untuk mencegah data leakage
         scaler = MinMaxScaler(feature_range=(0, 1))
-        scaled_vals = scaler.fit_transform(series_df["Omset"].values.reshape(-1, 1))
+        train_scaled = scaler.fit_transform(train_df["Omset"].values.reshape(-1, 1))
+        test_scaled = scaler.transform(test_df["Omset"].values.reshape(-1, 1))
 
-        X_all, y_all = [], []
-        for i in range(len(scaled_vals) - lb_val):
-            X_all.append(scaled_vals[i:(i + lb_val), 0])
-            y_all.append(scaled_vals[i + lb_val, 0])
-        X_all = np.array(X_all).reshape(-1, lb_val, 1)
-        y_all = np.array(y_all)
+        # Susun window data latih
+        X_train, y_train = [], []
+        for i in range(len(train_scaled) - lb_val):
+            X_train.append(train_scaled[i:(i + lb_val), 0])
+            y_train.append(train_scaled[i + lb_val, 0])
 
-        train_len_lstm = max(1, train_size - lb_val)
-        X_train, y_train = X_all[:train_len_lstm], y_all[:train_len_lstm]
-        X_test = X_all[train_len_lstm:]
+        # Susun window data uji dengan konteks ekor data latih
+        combined_for_test = np.vstack([train_scaled[-lb_val:], test_scaled])
+        X_test = []
+        for i in range(len(test_scaled)):
+            X_test.append(combined_for_test[i:(i + lb_val), 0])
 
+        X_train = np.array(X_train).reshape(-1, lb_val, 1) if len(X_train) > 0 else np.empty((0, lb_val, 1))
+        y_train = np.array(y_train)
+        X_test = np.array(X_test).reshape(-1, lb_val, 1) if len(X_test) > 0 else np.empty((0, lb_val, 1))
+
+        np.random.seed(42)
         tf.keras.utils.set_random_seed(42)
         model_lstm = Sequential([
             LSTM(32, activation="relu", input_shape=(lb_val, 1)),
+            Dropout(0.2),
             Dense(1)
         ])
         model_lstm.compile(optimizer="adam", loss="mean_squared_error")
-        model_lstm.fit(X_train, y_train, epochs=ep_val, batch_size=4, verbose=0)
+        if len(X_train) > 0:
+            model_lstm.fit(X_train, y_train, epochs=ep_val, batch_size=4, verbose=0)
 
-        pred_lstm = scaler.inverse_transform(model_lstm.predict(X_test, verbose=0)).flatten()
-        return model_arima, pred_arima, pred_lstm, test_df
+        if len(X_test) > 0:
+            pred_lstm = scaler.inverse_transform(model_lstm.predict(X_test, verbose=0)).flatten()
+        else:
+            pred_lstm = np.array([])
+
+        # Model ARIMA penuh & window terakhir terukur untuk prediksi masa depan
+        model_arima_full = ARIMA(series_df["Omset"].values, order=(p_val, d_val, q_val)).fit()
+        all_scaled = scaler.transform(series_df["Omset"].values.reshape(-1, 1)).flatten()
+        last_window_scaled = all_scaled[-lb_val:] if len(all_scaled) >= lb_val else np.pad(
+            all_scaled, (lb_val - len(all_scaled), 0), mode="edge"
+        )
+
+        return model_arima, model_arima_full, model_lstm, scaler, last_window_scaled, pred_arima, pred_lstm, test_df
 
     with st.spinner("Memproses model ARIMA & LSTM..."):
-        model_arima_fit, pred_arima, pred_lstm, test_df = train_models(
+        (
+            model_arima_fit,
+            model_arima_full,
+            model_lstm_fit,
+            lstm_scaler,
+            last_window_scaled,
+            pred_arima,
+            pred_lstm,
+            test_df,
+        ) = train_models(
             tuple(df.index), tuple(df["Omset"].values), p, d, q, epochs, look_back
         )
 
@@ -276,50 +454,27 @@ if df is not None and len(df) >= 15:
     pred_lstm_eval = pred_lstm[-m_len:]
     eval_dates = test_df.index[-m_len:]
 
+    # Hitung Metrik Evaluasi (MAE, RMSE, MAPE, dan Akurasi)
+    mae_lstm = mean_absolute_error(actual_vals, pred_lstm_eval)
+    rmse_lstm = root_mean_squared_error(actual_vals, pred_lstm_eval)
     mape_lstm = mean_absolute_percentage_error(actual_vals, pred_lstm_eval) * 100
+
+    mae_arima = mean_absolute_error(actual_vals, pred_arima_eval)
+    rmse_arima = root_mean_squared_error(actual_vals, pred_arima_eval)
     mape_arima = mean_absolute_percentage_error(actual_vals, pred_arima_eval) * 100
+
     acc_lstm = max(0.0, 100.0 - mape_lstm)
     acc_arima = max(0.0, 100.0 - mape_arima)
     best_model = "LSTM" if acc_lstm >= acc_arima else "ARIMA"
 
-    with head_right:
-        k1, k2, k3, k4 = st.columns(4)
-        with k1:
-            st.markdown(
-                f"""<div class="top-kpi-card">
-                    <div class="top-kpi-label">Estimasi Omset</div>
-                    <div class="top-kpi-val">{st.session_state["forecast_steps"]} Periode</div>
-                    <div class="top-kpi-sub">↗ Horizon</div>
-                </div>""",
-                unsafe_allow_html=True
-            )
-        with k2:
-            st.markdown(
-                f"""<div class="top-kpi-card">
-                    <div class="top-kpi-label">Akurasi LSTM</div>
-                    <div class="top-kpi-val">{acc_lstm:.1f}%</div>
-                    <div class="top-kpi-sub">(MAPE: {mape_lstm:.1f}%)</div>
-                </div>""",
-                unsafe_allow_html=True
-            )
-        with k3:
-            st.markdown(
-                f"""<div class="top-kpi-card">
-                    <div class="top-kpi-label">Akurasi ARIMA</div>
-                    <div class="top-kpi-val">{acc_arima:.1f}%</div>
-                    <div class="top-kpi-sub">(MAPE: {mape_arima:.1f}%)</div>
-                </div>""",
-                unsafe_allow_html=True
-            )
-        with k4:
-            st.markdown(
-                f"""<div class="top-kpi-card">
-                    <div class="top-kpi-label">Model Terbaik:</div>
-                    <div class="top-kpi-val">{best_model}</div>
-                    <div class="top-kpi-sub">&nbsp;</div>
-                </div>""",
-                unsafe_allow_html=True
-            )
+    render_kpi_grid(
+        st.session_state["forecast_steps"],
+        acc_lstm,
+        mape_lstm,
+        acc_arima,
+        mape_arima,
+        best_model
+    )
 
     st.markdown("---")
 
@@ -345,29 +500,74 @@ if df is not None and len(df) >= 15:
         fig_rep = style_dashboard_chart(fig_rep, "Grafik Rangkuman Omset")
         st.plotly_chart(fig_rep, use_container_width=True, config={"displayModeBar": False})
 
+        st.markdown("#### 🧪 Uji Stasioneritas (ADF Test) & Prapemrosesan")
+        adf_raw = prep_summary.get("adf_raw", {})
+        adf_diff = prep_summary.get("adf_diff", {})
+        adf_df = pd.DataFrame({
+            "Tahap": ["Data Awal (Level)", f"Differencing Orde d={d}"],
+            "ADF Statistic": [
+                f"{adf_raw.get('stat', np.nan):.4f}" if pd.notna(adf_raw.get("stat")) else "-",
+                f"{adf_diff.get('stat', np.nan):.4f}" if pd.notna(adf_diff.get("stat")) else "-"
+            ],
+            "p-value": [
+                f"{adf_raw.get('p_value', np.nan):.4f}" if pd.notna(adf_raw.get("p_value")) else "-",
+                f"{adf_diff.get('p_value', np.nan):.4f}" if pd.notna(adf_diff.get("p_value")) else "-"
+            ],
+            "Status (p < 0.05)": [
+                "Stasioner" if adf_raw.get("stationary") else "Non-Stasioner",
+                "Stasioner" if adf_diff.get("stationary") else "Non-Stasioner"
+            ]
+        })
+        st.dataframe(adf_df, use_container_width=True, hide_index=True)
+        st.caption(
+            f"Baris awal: {prep_summary.get('raw_rows', 0)} | "
+            f"Interpolasi linier: {prep_summary.get('missing_interp', 0)} nilai kosong | "
+            f"Data siap uji/latih: {prep_summary.get('clean_rows', 0)} baris (80:20)."
+        )
+
     elif active_nav == "masa_depan":
         st.markdown("#### 🔮 Prediksi Omset Masa Depan")
-        steps_val = st.slider(
-            "Pilih jumlah periode ke depan:",
-            min_value=1,
-            max_value=30,
-            value=st.session_state["forecast_steps"]
-        )
+        col_f1, col_f2 = st.columns([2, 1])
+        with col_f1:
+            steps_val = st.slider(
+                "Pilih jumlah periode ke depan:",
+                min_value=1,
+                max_value=30,
+                value=st.session_state["forecast_steps"]
+            )
+        with col_f2:
+            model_choice = st.selectbox(
+                "Pilih model prediksi:",
+                options=["Terbaik Otomatis", "ARIMA", "LSTM"],
+                index=0
+            )
         st.session_state["forecast_steps"] = steps_val
 
+        selected_model = best_model if model_choice == "Terbaik Otomatis" else model_choice
+
         if st.button("✨ Hitung Perkiraan Omset", use_container_width=True):
-            fc_vals = model_arima_fit.forecast(steps=steps_val)
-            last_dt = df.index[-1]
-            freq = pd.infer_freq(df.index) or "7D"
-            step_days = 7 if "7D" in str(freq) or "W" in str(freq) else 1
-            fut_dates = pd.date_range(start=last_dt + pd.Timedelta(days=step_days), periods=steps_val, freq=freq)
+            if selected_model == "ARIMA":
+                fc_vals = np.asarray(model_arima_full.forecast(steps=steps_val), dtype=float)
+            else:
+                current_window = last_window_scaled.copy()
+                fc_scaled = []
+                for _ in range(steps_val):
+                    x_input = current_window.reshape(1, look_back, 1)
+                    next_val = float(model_lstm_fit.predict(x_input, verbose=0)[0, 0])
+                    fc_scaled.append(next_val)
+                    current_window = np.append(current_window[1:], next_val)
+                fc_vals = lstm_scaler.inverse_transform(np.array(fc_scaled).reshape(-1, 1)).flatten()
+
+            fut_dates = get_future_dates(df.index, steps_val)
 
             disp_df = pd.DataFrame({
                 "Tanggal": fut_dates.strftime("%Y-%m-%d"),
+                "Model": selected_model,
                 "Perkiraan Omset": np.round(fc_vals, 0).astype(int)
             })
             st.session_state["forecast_result"] = {
                 "steps": steps_val,
+                "model": selected_model,
                 "total": int(round(np.sum(fc_vals))),
                 "disp_df": disp_df,
                 "fut_dates": fut_dates,
@@ -376,7 +576,10 @@ if df is not None and len(df) >= 15:
 
         if "forecast_result" in st.session_state:
             res = st.session_state["forecast_result"]
-            st.success(f"Total estimasi {res['steps']} periode ke depan: **Rp {res['total']:,.0f}**")
+            st.success(
+                f"Total estimasi {res['steps']} periode ke depan (**{res['model']}**): "
+                f"**Rp {res['total']:,.0f}**"
+            )
             st.dataframe(res["disp_df"], use_container_width=True, hide_index=True)
 
             d1, d2 = st.columns(2)
@@ -384,7 +587,7 @@ if df is not None and len(df) >= 15:
                 st.download_button(
                     "📥 Unduh CSV",
                     data=res["disp_df"].to_csv(index=False).encode("utf-8-sig"),
-                    file_name=f"prediksi_omset_{res['steps']}.csv",
+                    file_name=f"prediksi_omset_{res['model'].lower()}_{res['steps']}.csv",
                     mime="text/csv",
                     use_container_width=True
                 )
@@ -392,7 +595,7 @@ if df is not None and len(df) >= 15:
                 st.download_button(
                     "📊 Unduh Excel",
                     data=convert_df_to_excel(res["disp_df"]),
-                    file_name=f"prediksi_omset_{res['steps']}.xlsx",
+                    file_name=f"prediksi_omset_{res['model'].lower()}_{res['steps']}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True
                 )
@@ -427,16 +630,28 @@ if df is not None and len(df) >= 15:
             mode="lines+markers", name="Prediksi ARIMA",
             line=dict(color="#f87171", width=2, dash="dash")
         ))
-        fig = style_dashboard_chart(fig, "Perbandingan Data Aktual vs Prediksi LSTM & ARIMA")
+        fig = style_dashboard_chart(fig, "Perbandingan Aktual vs LSTM & ARIMA")
         st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
 
+        st.markdown("#### 📐 Ringkasan Metrik Evaluasi Model (Data Uji)")
+        eval_metrics_df = pd.DataFrame({
+            "Model": ["LSTM", f"ARIMA({p},{d},{q})"],
+            "MAE (Rp)": [f"Rp {mae_lstm:,.0f}", f"Rp {mae_arima:,.0f}"],
+            "RMSE (Rp)": [f"Rp {rmse_lstm:,.0f}", f"Rp {rmse_arima:,.0f}"],
+            "MAPE (%)": [f"{mape_lstm:.2f}%", f"{mape_arima:.2f}%"],
+            "Akurasi (%)": [f"{acc_lstm:.2f}%", f"{acc_arima:.2f}%"]
+        })
+        st.dataframe(eval_metrics_df, use_container_width=True, hide_index=True)
+
 else:
-    with head_right:
-        k1, k2, k3, k4 = st.columns(4)
-        k1.markdown("""<div class="top-kpi-card"><div class="top-kpi-label">Estimasi Omset</div><div class="top-kpi-val">7 Periode</div><div class="top-kpi-sub">↗ Horizon</div></div>""", unsafe_allow_html=True)
-        k2.markdown("""<div class="top-kpi-card"><div class="top-kpi-label">Akurasi LSTM</div><div class="top-kpi-val">-</div><div class="top-kpi-sub">(MAPE: -)</div></div>""", unsafe_allow_html=True)
-        k3.markdown("""<div class="top-kpi-card"><div class="top-kpi-label">Akurasi ARIMA</div><div class="top-kpi-val">-</div><div class="top-kpi-sub">(MAPE: -)</div></div>""", unsafe_allow_html=True)
-        k4.markdown("""<div class="top-kpi-card"><div class="top-kpi-label">Model Terbaik:</div><div class="top-kpi-val">-</div><div class="top-kpi-sub">&nbsp;</div></div>""", unsafe_allow_html=True)
+    render_kpi_grid(st.session_state["forecast_steps"], None, None, None, None, None)
 
     st.markdown("---")
-    st.info("👈 Silakan unggah file catatan penjualan (`.csv` atau `.xlsx`) pada panel **Upload File** di sidebar kiri.")
+    if uploaded_file is None:
+        st.info("👈 Buka menu sidebar lalu unggah file catatan penjualan (`.csv` atau `.xlsx`).")
+    else:
+        valid_rows = len(df) if df is not None else 0
+        st.warning(
+            f"Data valid setelah pembersihan hanya **{valid_rows} baris** (minimal **15 baris** diperlukan). "
+            "Periksa apakah format tanggal dan angka omset sudah valid tanpa teks atau simbol mata uang."
+        )
